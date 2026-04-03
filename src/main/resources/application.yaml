@@ -1,0 +1,13 @@
+server:
+  port: 9000
+spring:
+  application:
+    name: auth-server
+
+
+logging:
+  level:
+    root: ERROR
+    org.springframework.security: DEBUG
+    org.springframework.security.oauth2: DEBUG
+    org.springframework.web: DEBUG
