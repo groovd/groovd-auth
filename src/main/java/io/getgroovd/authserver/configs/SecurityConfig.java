@@ -5,7 +5,9 @@ import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.RSAKey;
@@ -13,6 +15,7 @@ import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -23,9 +26,9 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configuration.OAuth2AuthorizationServerConfiguration;
 import org.springframework.security.config.annotation.web.configurers.oauth2.server.authorization.OAuth2AuthorizationServerConfigurer;
-import org.springframework.security.core.userdetails.User;
-import org.springframework.security.core.userdetails.UserDetails;
-import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.oidc.OidcScopes;
@@ -35,7 +38,8 @@ import org.springframework.security.oauth2.server.authorization.client.Registere
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings;
 import org.springframework.security.oauth2.server.authorization.settings.ClientSettings;
-import org.springframework.security.provisioning.InMemoryUserDetailsManager;
+import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext;
+import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
@@ -69,7 +73,9 @@ import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
 @Slf4j
 @Configuration
 @EnableWebSecurity
+@RequiredArgsConstructor
 public class SecurityConfig {
+    private final PasswordEncoder passwordEncoder;
 
     /**
      * Filter chain dédiée aux endpoints OAuth2 et OpenID Connect.
@@ -155,45 +161,15 @@ public class SecurityConfig {
             HttpSecurity http) {
         return http
                 .authorizeHttpRequests((authorize) -> authorize
+                        .requestMatchers(AuthenticationEnums.AUTH_REQUEST_PATH.getValue()).permitAll()
                         .anyRequest().authenticated()
                 )
+                .csrf((httpSecurityCsrfConfigurer -> httpSecurityCsrfConfigurer
+                        .ignoringRequestMatchers(AuthenticationEnums.AUTH_REQUEST_PATH.getValue())))
                 // Form login handles the redirect to the login page from the
                 // authorization server filter chain
                 .formLogin(Customizer.withDefaults())
                 .build();
-    }
-
-    /**
-     * Fournit le service de chargement des utilisateurs pour l'authentification.
-     *
-     * <p><strong>C'est quoi un UserDetailsService ?</strong><br>
-     * Quand un utilisateur saisit son login/mot de passe, Spring Security appelle ce service
-     * pour charger les informations de cet utilisateur (existe-t-il ? quel est son mot de passe
-     * hashé ? quels sont ses rôles ?). Ici on utilise un utilisateur en mémoire.</p>
-     *
-     * <p><strong>Attention — usage temporaire :</strong><br>
-     * {@code withDefaultPasswordEncoder()} est marqué @Deprecated car il stocke le mot de passe
-     * de façon non sécurisée. C'est acceptable uniquement pour les tests locaux.
-     * En production, il faudra charger les utilisateurs depuis une base de données.</p>
-     *
-     * <p><strong>Pourquoi {@code authorities} et pas {@code roles} ?</strong><br>
-     * {@code roles("USER")} ajoute automatiquement le préfixe "ROLE_" → "ROLE_USER".
-     * {@code authorities("ROLE_USER")} définit l'authority exacte sans transformation.
-     * Les deux sont équivalents ici ; {@code authorities} est utilisé pour garder
-     * le contrôle explicite sur la valeur.</p>
-     *
-     * @return un {@link UserDetailsService} en mémoire avec un utilisateur de test
-     */
-    @Bean
-    public UserDetailsService userDetailsService() {
-        UserDetails userDetails = User.withDefaultPasswordEncoder()
-                .username(AuthenticationEnums.USER_NAME.getValue())
-                .password(AuthenticationEnums.USER_PASSWORD.getValue())
-                .authorities(AuthenticationEnums.USER_ROLE.getValue())
-                //.roles(AuthenticationEnums.USER_ROLE.getValue())
-                .build();
-
-        return new InMemoryUserDetailsManager(userDetails);
     }
 
     /**
@@ -238,7 +214,7 @@ public class SecurityConfig {
     public RegisteredClientRepository registeredClientRepository() {
         RegisteredClient oidcClient = RegisteredClient.withId(UUID.randomUUID().toString())
                 .clientId(AuthenticationEnums.OIDC_CLIENT_ID.getValue())
-                .clientSecret(AuthenticationEnums.OIDC_CLIENT_SECRET.getValue())
+                .clientSecret(passwordEncoder.encode(AuthenticationEnums.OIDC_CLIENT_SECRET.getValue()))
                 .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
                 .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
                 .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
@@ -250,6 +226,65 @@ public class SecurityConfig {
                 .build();
 
         return new InMemoryRegisteredClientRepository(oidcClient);
+    }
+
+    /**
+     * Personnalise le contenu des tokens JWT émis par le serveur d'autorisation.
+     *
+     * <p><strong>C'est quoi un TokenCustomizer ?</strong><br>
+     * Par défaut, Spring Authorization Server émet des tokens JWT avec un contenu minimal
+     * (sub, iss, exp, iat, scope...). Ce bean permet d'ajouter des claims personnalisés
+     * en fonction du type de token émis.</p>
+     *
+     * <p><strong>Deux types de tokens sont personnalisés ici :</strong></p>
+     *
+     * <p><strong>1. ID Token</strong> ({@code id_token}) :<br>
+     * Token d'identité OIDC consommé par le client pour connaître l'utilisateur connecté.
+     * On y ajoute {@code token_type = "id_token"} pour identifier explicitement
+     * le type côté client.</p>
+     *
+     * <p><strong>2. Access Token</strong> ({@code access_token}) :<br>
+     * Token d'accès envoyé par le client à chaque appel API. On y ajoute :</p>
+     * <ul>
+     *   <li>{@code token_type} : identifiant du type de token</li>
+     *   <li>{@code userName} : le username de l'utilisateur connecté</li>
+     *   <li>{@code roles} : les rôles de l'utilisateur filtrés sur le préfixe {@code ROLE_}</li>
+     * </ul>
+     *
+     * <p><strong>Pourquoi filtrer sur {@code ROLE_} ?</strong><br>
+     * {@code authentication.getAuthorities()} retourne toutes les authorities de l'utilisateur,
+     * y compris les authorities internes de Spring Security comme {@code FACTOR_PASSWORD}
+     * (utilisée par le mécanisme 2FA). Ces authorities internes ne doivent pas être exposées
+     * dans le token JWT consommé par les Resource Servers — elles n'ont de sens que
+     * dans le contexte du serveur d'autorisation.</p>
+     *
+     * @return le customizer de tokens JWT
+     */
+    @Bean
+    public OAuth2TokenCustomizer<JwtEncodingContext> tokenCustomizer() {
+        return tokenContext -> {
+            Authentication authentication = tokenContext.getPrincipal();
+            if(tokenContext.getTokenType().getValue().equals(AuthenticationEnums.ID_TOKEN.getValue())) {
+                tokenContext.getClaims().claim(
+                        AuthenticationEnums.TOKEN_TYPE.getValue(),
+                        AuthenticationEnums.ID_TOKEN.getValue());
+            }
+            if(tokenContext.getTokenType().getValue().equals(AuthenticationEnums.ACCESS_TOKEN.getValue())) {
+                tokenContext.getClaims().claim(
+                        AuthenticationEnums.TOKEN_TYPE.getValue(),
+                        AuthenticationEnums.ACCESS_TOKEN.getValue());
+
+                Set<String> roles = authentication.getAuthorities().stream()
+                        .map(GrantedAuthority::getAuthority)
+                        .filter(authority ->
+                                authority != null && authority.startsWith(AuthenticationEnums.ROLE_PREFIX.getValue()))
+                        .collect(Collectors.toSet());
+
+                tokenContext.getClaims()
+                        .claim("userName", authentication.getName())
+                        .claim("roles", roles);
+            }
+        };
     }
 
     /**

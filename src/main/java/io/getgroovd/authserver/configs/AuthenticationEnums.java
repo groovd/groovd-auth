@@ -25,6 +25,7 @@ import lombok.RequiredArgsConstructor;
 @Getter
 @RequiredArgsConstructor
 public enum AuthenticationEnums {
+    AUTH_REQUEST_PATH("/auth/**", "Authentication path"),
 
     /**
      * Chemin de la page de login HTML.
@@ -35,30 +36,11 @@ public enum AuthenticationEnums {
      */
     LOGIN_FORM_URL("/login", "Login form path"),
 
-    /**
-     * Nom d'utilisateur du compte de test.
-     *
-     * <p>Utilisé pour créer un utilisateur en mémoire via {@link SecurityConfig#userDetailsService()}.
-     * À remplacer par une vraie base d'utilisateurs en production.</p>
-     */
-    USER_NAME("user", "Default user name for testing purposes"),
-
-    /**
-     * Mot de passe du compte de test (en clair).
-     *
-     * <p>Stocké sans hashage grâce au préfixe {@code {noop}} appliqué dans
-     * {@link SecurityConfig#userDetailsService()}. En production, utiliser
-     * BCrypt ({@code {bcrypt}}) ou Argon2.</p>
-     */
-    USER_PASSWORD("password", "Default user password for testing purposes"),
-
-    /**
-     * Rôle accordé à l'utilisateur de test.
-     *
-     * <p>En Spring Security, les rôles sont des authorities préfixées par {@code ROLE_}.
-     * Ce rôle est utilisé pour les vérifications d'accès ({@code hasRole("USER")}).</p>
-     */
-    USER_ROLE("ROLE_USER", "Default user role for testing purposes"),
+    ID_TOKEN("id_token", "ID token"),
+    TOKEN_TYPE("token_type", "Token type"),
+    ACCESS_TOKEN("access_token", "Access token"),
+    REFRESH_TOKEN("refresh_token", "Refresh token"),
+    ROLE_PREFIX("ROLE_", "Role prefix"),
 
     /**
      * Identifiant public du client OAuth2.
@@ -79,7 +61,7 @@ public enum AuthenticationEnums {
      * <p>Ce secret est envoyé dans le header {@code Authorization: Basic} lors de
      * l'échange du code d'autorisation contre les tokens.</p>
      */
-    OIDC_CLIENT_SECRET("{noop}secret", "OIDC client secret"),
+    OIDC_CLIENT_SECRET("secret", "OIDC client secret"),
 
     /**
      * URI de redirection après autorisation (redirect_uri).
