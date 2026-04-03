@@ -1,25 +1,19 @@
 package io.getgroovd.authserver.configs;
 
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
-import java.security.NoSuchAlgorithmException;
-import java.security.interfaces.RSAPrivateKey;
-import java.security.interfaces.RSAPublicKey;
-import java.util.Set;
-import java.util.UUID;
-import java.util.stream.Collectors;
-
 import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
-
+import io.getgroovd.authserver.federation.FederatedIdentityConfigurer;
+import io.getgroovd.authserver.federation.UserRepositoryOAuth2UserHandler;
+import io.getgroovd.authserver.repositories.GoogleUserRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
@@ -28,232 +22,161 @@ import org.springframework.security.config.annotation.web.configuration.OAuth2Au
 import org.springframework.security.config.annotation.web.configurers.oauth2.server.authorization.OAuth2AuthorizationServerConfigurer;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.session.SessionRegistry;
+import org.springframework.security.core.session.SessionRegistryImpl;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.server.authorization.InMemoryOAuth2AuthorizationConsentService;
+import org.springframework.security.oauth2.server.authorization.InMemoryOAuth2AuthorizationService;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsentService;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings;
 import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
+import org.springframework.security.web.authentication.logout.SimpleUrlLogoutSuccessHandler;
+import org.springframework.security.web.session.HttpSessionEventPublisher;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
 
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
 
 /**
- * Configuration principale de la sécurité OAuth2 / OpenID Connect.
+ * Configuration de sécurité principale du serveur d'autorisation.
  *
- * <p>Cette classe définit les deux éléments fondamentaux d'un serveur d'autorisation OAuth2 :</p>
- * <ul>
- *   <li>Les <strong>filter chains</strong> : des chaînes de filtres HTTP qui interceptent
- *       les requêtes et vérifient les droits d'accès avant de les laisser passer.</li>
- *   <li>Les <strong>beans de configuration</strong> : les composants nécessaires au
- *       fonctionnement du serveur (gestion des clients, des tokens, des clés de signature...).</li>
- * </ul>
- *
- * <p><strong>Pourquoi deux filter chains ?</strong><br>
- * En OAuth2, il faut séparer deux responsabilités :</p>
+ * <p>Définit deux filter chains distincts, ordonnés par priorité :
  * <ol>
- *   <li>Les endpoints OAuth2 (/oauth2/authorize, /oauth2/token...) — gérés par {@link #authorizationServerSecurityFilterChain}</li>
- *   <li>Tout le reste (pages HTML, login form...) — géré par {@link #defaultSecurityFilterChain}</li>
+ *   <li><strong>Order 1 — {@code authorizationServerSecurityFilterChain}</strong> : gère
+ *       les Protocol Endpoints OAuth2/OIDC (token, introspection, jwks, userinfo…).</li>
+ *   <li><strong>Order 2 — {@code defaultWebSecurityFilterChain}</strong> : gère
+ *       l'authentification des utilisateurs via form-login et OAuth2 Login (fédération
+ *       Google, Facebook).</li>
  * </ol>
  *
- * <p><strong>Note importante (Spring Boot 4 / Spring Security 7) :</strong><br>
- * La classe {@link OAuth2AuthorizationServerConfigurer} a été intégrée directement dans
- * Spring Security. Elle s'instancie avec {@code new OAuth2AuthorizationServerConfigurer()}
- * au lieu de l'ancienne méthode statique {@code authorizationServer()} des versions précédentes.</p>
+ * <p>La fédération d'identité est configurée via {@link FederatedIdentityConfigurer},
+ * qui orchestre la redirection vers le fournisseur externe, la gestion du callback OAuth2,
+ * et le provisionnement JIT de l'utilisateur en base lors de sa première connexion via
+ * {@link UserRepositoryOAuth2UserHandler}.
  *
- * @see <a href="https://docs.spring.io/spring-authorization-server/reference/getting-started.html">Spring Authorization Server - Getting Started</a>
+ * <p>Les tokens JWT incluent des claims personnalisés ({@code roles}, {@code username},
+ * {@code token_type}) ajoutés par le bean {@link #tokenCustomizer()}.
  */
 @Slf4j
 @Configuration
 @EnableWebSecurity
 @RequiredArgsConstructor
 public class SecurityConfig {
+    private final GoogleUserRepository googleUserRepository;
 
     /**
-     * Filter chain dédiée aux endpoints OAuth2 et OpenID Connect.
-     *
-     * <p><strong>C'est quoi une filter chain ?</strong><br>
-     * Imagine une rangée de videurs à l'entrée d'une boîte de nuit. Chaque requête HTTP
-     * doit passer devant tous les videurs dans l'ordre. Si un videur refuse, la requête
-     * ne passe pas. Spring Security fonctionne exactement comme ça.</p>
-     *
-     * <p><strong>Ce que fait cette filter chain :</strong></p>
-     * <ul>
-     *   <li>{@code securityMatcher} : elle ne s'applique qu'aux URLs des endpoints OAuth2
-     *       (/oauth2/authorize, /oauth2/token, /oauth2/jwks, /.well-known/openid-configuration...).
-     *       Les autres URLs sont ignorées par cette chain.</li>
-     *   <li>{@code with(authorizationServerConfigurer)} : active tous les mécanismes OAuth2
-     *       (validation des clients, émission des tokens, vérification des codes...).</li>
-     *   <li>{@code oidc(withDefaults())} : active OpenID Connect 1.0, ce qui ajoute
-     *       le support de l'ID Token et de l'endpoint /userinfo.</li>
-     *   <li>{@code anyRequest().authenticated()} : toute requête vers ces endpoints
-     *       nécessite d'être authentifié.</li>
-     *   <li>{@code exceptionHandling} : si un utilisateur non connecté tente d'accéder
-     *       à /oauth2/authorize depuis un navigateur (HTML), il est redirigé vers /login
-     *       au lieu de recevoir une erreur 401 brute.</li>
-     * </ul>
-     *
-     * <p><strong>Ordre @Order(1) :</strong><br>
-     * Spring évalue les filter chains dans l'ordre croissant. Cette chain est prioritaire
-     * sur la chain par défaut (Order 2) pour les URLs OAuth2.</p>
-     *
-     * @param http le builder de configuration HTTP fourni par Spring Security
-     * @return la filter chain configurée pour les endpoints OAuth2
+     * 1. A Spring Security filter chain for the Protocol Endpoints.
+     * @param http httpSecurity
+     * @return a security filter chain
      */
     @Bean
     @Order(1)
     public SecurityFilterChain authorizationServerSecurityFilterChain(
             HttpSecurity http) {
-
+        log.info("# authorizationServerSecurityFilterChain() bean called");
         OAuth2AuthorizationServerConfigurer authorizationServerConfigurer =
                 new OAuth2AuthorizationServerConfigurer();
-
         return http
                 .securityMatcher(authorizationServerConfigurer.getEndpointsMatcher())
                 .with(authorizationServerConfigurer, (authorizationServer) ->
-                        authorizationServer
-                                .oidc(Customizer.withDefaults())	// Enable OpenID Connect 1.0
-                )
+                        authorizationServer.oidc(Customizer.withDefaults()))	// Enable OpenID Connect 1.0
                 .authorizeHttpRequests((authorize) ->
-                        authorize
-                                .anyRequest().authenticated()
-                )
-                // Redirect to the login page when not authenticated from the
-                // authorization endpoint
+                        authorize.anyRequest().authenticated())
+                // Redirect to the login page when not authenticated from the authorization endpoint
                 .exceptionHandling((exceptions) -> exceptions
                         .defaultAuthenticationEntryPointFor(
-                                new LoginUrlAuthenticationEntryPoint(AuthenticationEnums.LOGIN_FORM_URL.getValue()),
-                                new MediaTypeRequestMatcher(MediaType.TEXT_HTML)
-                        )
-                )
+                                new LoginUrlAuthenticationEntryPoint("/login"),
+                                new MediaTypeRequestMatcher(MediaType.TEXT_HTML)))
+                // Accept access tokens for User Info and/or Client Registration
+                .oauth2ResourceServer((resourceServer) ->
+                        resourceServer.jwt(Customizer.withDefaults()))
                 .build();
     }
 
     /**
-     * Filter chain par défaut pour toutes les autres URLs (hors endpoints OAuth2).
-     *
-     * <p><strong>Ce que fait cette filter chain :</strong></p>
-     * <ul>
-     *   <li>{@code anyRequest().authenticated()} : toute URL nécessite d'être connecté.</li>
-     *   <li>{@code formLogin(withDefaults())} : active le formulaire de login HTML classique
-     *       de Spring Security (page /login générée automatiquement avec champs username/password).
-     *       C'est ce formulaire qui est affiché quand l'utilisateur arrive sur /oauth2/authorize
-     *       sans être connecté.</li>
-     * </ul>
-     *
-     * <p><strong>Ordre @Order(2) :</strong><br>
-     * Cette chain s'applique à tout ce que la chain Order(1) ne capture pas.</p>
-     *
-     * @param http le builder de configuration HTTP fourni par Spring Security
-     * @return la filter chain par défaut
+     * 2. A Spring Security filter chain for authentication.
+     * @param http httpSecurity
+     * @return a security filter chain
      */
     @Bean
     @Order(2)
-    public SecurityFilterChain defaultSecurityFilterChain(
-            HttpSecurity http) {
+    public SecurityFilterChain defaultWebSecurityFilterChain(HttpSecurity http) {
+        log.info("# defaultWebSecurityFilterChain() bean called");
+        FederatedIdentityConfigurer federatedIdentityConfigurer = new FederatedIdentityConfigurer();
         return http
                 .authorizeHttpRequests((authorize) -> authorize
-                        .requestMatchers(AuthenticationEnums.AUTH_REQUEST_PATH.getValue()).permitAll()
-                        .requestMatchers(AuthenticationEnums.CLIENT_REQUEST_PATH.getValue()).permitAll()
-                        .anyRequest().authenticated()
-                )
-                .csrf((httpSecurityCsrfConfigurer -> httpSecurityCsrfConfigurer
-                        .ignoringRequestMatchers(AuthenticationEnums.AUTH_REQUEST_PATH.getValue())
-                        .ignoringRequestMatchers(AuthenticationEnums.CLIENT_REQUEST_PATH.getValue())))
-                // Form login handles the redirect to the login page from the
-                // authorization server filter chain
-                .formLogin(Customizer.withDefaults())
+                        .requestMatchers("/login", "/logout").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/auth").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/clients").permitAll()
+                        .requestMatchers("/assets/**", "/webjars/**").permitAll()
+                        .anyRequest().authenticated())
+                // Form login handles the redirect to the login page from the authorization server filter chain
+                .csrf(csrfConfigurer ->
+                        csrfConfigurer.ignoringRequestMatchers("/auth", "/clients"))
+                .formLogin(formLogin -> formLogin
+                        .loginPage("/login"))
+                .oauth2Login(oauth2Login -> oauth2Login
+                        .loginPage("/login"))
+                .logout(logout -> {
+                    SimpleUrlLogoutSuccessHandler logoutSuccessHandler = new SimpleUrlLogoutSuccessHandler();
+                    logoutSuccessHandler.setDefaultTargetUrl("/login?logout");
+                    logout
+                            .logoutUrl("/logout")
+                            .logoutSuccessHandler(logoutSuccessHandler)
+                            .deleteCookies("JSESSIONID")
+                            .invalidateHttpSession(true)
+                            .clearAuthentication(true);
+                })
+                .with(
+                        federatedIdentityConfigurer,
+                        configurer -> configurer
+                                .oauth2UserHandler(new UserRepositoryOAuth2UserHandler(googleUserRepository))
+                                .loginPageUrl("/login"))
                 .build();
     }
 
-
     /**
-     * Personnalise le contenu des tokens JWT émis par le serveur d'autorisation.
-     *
-     * <p><strong>C'est quoi un TokenCustomizer ?</strong><br>
-     * Par défaut, Spring Authorization Server émet des tokens JWT avec un contenu minimal
-     * (sub, iss, exp, iat, scope...). Ce bean permet d'ajouter des claims personnalisés
-     * en fonction du type de token émis.</p>
-     *
-     * <p><strong>Deux types de tokens sont personnalisés ici :</strong></p>
-     *
-     * <p><strong>1. ID Token</strong> ({@code id_token}) :<br>
-     * Token d'identité OIDC consommé par le client pour connaître l'utilisateur connecté.
-     * On y ajoute {@code token_type = "id_token"} pour identifier explicitement
-     * le type côté client.</p>
-     *
-     * <p><strong>2. Access Token</strong> ({@code access_token}) :<br>
-     * Token d'accès envoyé par le client à chaque appel API. On y ajoute :</p>
-     * <ul>
-     *   <li>{@code token_type} : identifiant du type de token</li>
-     *   <li>{@code userName} : le username de l'utilisateur connecté</li>
-     *   <li>{@code roles} : les rôles de l'utilisateur filtrés sur le préfixe {@code ROLE_}</li>
-     * </ul>
-     *
-     * <p><strong>Pourquoi filtrer sur {@code ROLE_} ?</strong><br>
-     * {@code authentication.getAuthorities()} retourne toutes les authorities de l'utilisateur,
-     * y compris les authorities internes de Spring Security comme {@code FACTOR_PASSWORD}
-     * (utilisée par le mécanisme 2FA). Ces authorities internes ne doivent pas être exposées
-     * dans le token JWT consommé par les Resource Servers — elles n'ont de sens que
-     * dans le contexte du serveur d'autorisation.</p>
-     *
-     * @return le customizer de tokens JWT
+     * We want to define JWT with custom claims
+     * @return OAuth2TokenCustomizer
      */
     @Bean
-    public OAuth2TokenCustomizer<JwtEncodingContext> tokenCustomizer() {
-        return tokenContext -> {
-            Authentication authentication = tokenContext.getPrincipal();
-            if(tokenContext.getTokenType().getValue().equals(AuthenticationEnums.ID_TOKEN.getValue())) {
-                tokenContext.getClaims().claim(
-                        AuthenticationEnums.TOKEN_TYPE.getValue(),
-                        AuthenticationEnums.ID_TOKEN.getValue());
+    public OAuth2TokenCustomizer<JwtEncodingContext> tokenCustomizer(){
+        return context -> {
+            Authentication principalUser = context.getPrincipal();
+            // we intercept principal and read tokens: idToken & accessToken
+            if(context.getTokenType().getValue().equals("id_token")) {
+                context.getClaims().claim("token_type", "id token");
             }
-            if(tokenContext.getTokenType().getValue().equals(AuthenticationEnums.ACCESS_TOKEN.getValue())) {
-                tokenContext.getClaims().claim(
-                        AuthenticationEnums.TOKEN_TYPE.getValue(),
-                        AuthenticationEnums.ACCESS_TOKEN.getValue());
-
-                Set<String> roles = authentication.getAuthorities().stream()
+            if(context.getTokenType().getValue().equals("access_token")) {
+                context.getClaims().claim("token_type", "access token");
+                // TODO: improve to get also role + authorities
+                Set<String> roles = principalUser.getAuthorities()
+                        .stream()
                         .map(GrantedAuthority::getAuthority)
-                        .filter(authority ->
-                                authority != null && authority.startsWith(AuthenticationEnums.ROLE_PREFIX.getValue()))
                         .collect(Collectors.toSet());
-
-                tokenContext.getClaims()
-                        .claim("userName", authentication.getName())
-                        .claim("roles", roles);
+                context.getClaims()
+                        .claim("roles", roles)
+                        .claim("username", principalUser.getName());
             }
         };
     }
 
     /**
-     * Fournit la source de clés JWK (JSON Web Key) utilisée pour signer les tokens JWT.
-     *
-     * <p><strong>Pourquoi des clés RSA ?</strong><br>
-     * Les tokens JWT émis par ce serveur sont signés numériquement pour garantir qu'ils
-     * n'ont pas été falsifiés. On utilise une paire de clés asymétriques RSA :</p>
-     * <ul>
-     *   <li><strong>Clé privée</strong> : connue uniquement du serveur d'autorisation.
-     *       Elle sert à signer les tokens.</li>
-     *   <li><strong>Clé publique</strong> : disponible publiquement à l'endpoint
-     *       {@code /oauth2/jwks}. Toute application (Resource Server, client...)
-     *       peut l'utiliser pour vérifier qu'un token est authentique.</li>
-     * </ul>
-     *
-     * <p><strong>C'est quoi un JWKSet ?</strong><br>
-     * Un JWKSet (JSON Web Key Set) est simplement un ensemble de clés publiques exposé
-     * en JSON. Le Resource Server (ton API) appelle {@code /oauth2/jwks} au démarrage
-     * pour récupérer cette clé et pouvoir valider les tokens sans appeler le serveur
-     * d'autorisation à chaque requête.</p>
-     *
-     * <p><strong>Attention — usage temporaire :</strong><br>
-     * Les clés sont générées à chaque démarrage du serveur. En production, il faut
-     * utiliser des clés persistantes (stockées en base ou dans un vault), sinon tous
-     * les tokens émis avant un redémarrage deviennent invalides.</p>
-     *
-     * @return une {@link JWKSource} contenant la clé RSA publique/privée
+     * 5. An instance of com.nimbusds.jose.jwk.source.JWKSource for signing access tokens.
+     * @return JWKSource
      */
     @Bean
     public JWKSource<SecurityContext> jwkSource() {
+        log.info("Configuring JWKSource");
         KeyPair keyPair = generateRsaKey();
         RSAPublicKey publicKey = (RSAPublicKey) keyPair.getPublic();
         RSAPrivateKey privateKey = (RSAPrivateKey) keyPair.getPrivate();
@@ -265,76 +188,95 @@ public class SecurityConfig {
         return new ImmutableJWKSet<>(jwkSet);
     }
 
-
     /**
-     * Génère une paire de clés RSA 2048 bits au démarrage de l'application.
-     *
-     * <p><strong>Pourquoi 2048 bits ?</strong><br>
-     * C'est la taille minimale recommandée par les standards de sécurité actuels pour RSA.
-     * Plus le nombre de bits est grand, plus la clé est difficile à casser, mais plus
-     * la signature est lente. 2048 bits est le bon compromis sécurité/performance.</p>
-     *
-     * @return une paire de clés RSA (publique + privée)
-     * @throws IllegalStateException si l'algorithme RSA n'est pas disponible dans la JVM
-     *                               (ne devrait jamais arriver avec une JVM standard)
+     * 6. An instance of java.security.KeyPair with keys generated on startup used to create the JWKSource above.
+     * @return KeyPair
      */
     private static KeyPair generateRsaKey() {
+        log.info("Configuring generateRsaKey");
         KeyPair keyPair;
         try {
-            KeyPairGenerator keyPairGenerator = KeyPairGenerator
-                    .getInstance(AuthenticationEnums.RSA.getValue());
+            KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
             keyPairGenerator.initialize(2048);
             keyPair = keyPairGenerator.generateKeyPair();
         }
-        catch (NoSuchAlgorithmException ex) {
+        catch (Exception ex) {
             throw new IllegalStateException(ex);
         }
         return keyPair;
     }
 
     /**
-     * Fournit le décodeur de tokens JWT utilisé par ce serveur pour valider ses propres tokens.
-     *
-     * <p><strong>Pourquoi le serveur d'autorisation a-t-il besoin de décoder ses propres tokens ?</strong><br>
-     * Certains endpoints OIDC (comme {@code /userinfo}) nécessitent de valider le token
-     * présenté par le client. Ce décodeur est aussi utilisé par les fonctionnalités OIDC
-     * internes au serveur.</p>
-     *
-     * <p>{@link OAuth2AuthorizationServerConfiguration#jwtDecoder} est un utilitaire fourni
-     * par Spring qui crée un décodeur JWT configuré pour utiliser les clés JWK de ce serveur.</p>
-     *
-     * @param jwkSource la source de clés JWK définie dans {@link #jwkSource()}
-     * @return un {@link JwtDecoder} capable de valider les tokens signés par ce serveur
+     * 7. An instance of JwtDecoder for decoding signed access tokens.
+     * @param jwkSource JWKSource
+     * @return JwtDecoder
      */
     @Bean
     public JwtDecoder jwtDecoder(JWKSource<SecurityContext> jwkSource) {
+        log.info("Configuring JwtDecoder");
         return OAuth2AuthorizationServerConfiguration.jwtDecoder(jwkSource);
     }
 
     /**
-     * Configure les paramètres globaux du serveur d'autorisation.
-     *
-     * <p><strong>C'est quoi l'issuer ?</strong><br>
-     * L'issuer (émetteur) est l'identifiant unique de ce serveur d'autorisation. Il est
-     * inclus dans chaque token JWT dans le claim {@code iss}. Le Resource Server vérifie
-     * ce claim pour s'assurer que le token provient bien du bon serveur.</p>
-     *
-     * <p>L'issuer est aussi l'URL de base utilisée pour construire tous les endpoints
-     * OAuth2. Par exemple avec {@code http://127.0.0.1:9000} :</p>
-     * <ul>
-     *   <li>{@code http://127.0.0.1:9000/oauth2/authorize}</li>
-     *   <li>{@code http://127.0.0.1:9000/oauth2/token}</li>
-     *   <li>{@code http://127.0.0.1:9000/oauth2/jwks}</li>
-     *   <li>{@code http://127.0.0.1:9000/.well-known/openid-configuration}</li>
-     * </ul>
-     *
-     * @return les paramètres du serveur d'autorisation avec l'issuer configuré
+     * 8. An instance of AuthorizationServerSettings to configure Spring Authorization Server.
+     * @return AuthorizationServerSettings
      */
     @Bean
     public AuthorizationServerSettings authorizationServerSettings() {
+        log.info("Configuring authorizationServerSettings");
         return AuthorizationServerSettings.builder()
-                .issuer(AuthenticationEnums.ISSUER_URI.getValue())
+                .issuer("http://localhost:9000")
                 .build();
     }
 
+    /**
+     * Registre des sessions actives.
+     * <p>Permet de suivre les sessions Spring Security en cours. Utile pour l'invalidation
+     * de session lors du logout ou pour limiter le nombre de sessions simultanées par
+     * utilisateur. Nécessite {@link #httpSessionEventPublisher()} pour rester synchronisé.
+     *
+     * @return registre de sessions en mémoire
+     */
+    @Bean
+    public SessionRegistry sessionRegistry() {
+        return new SessionRegistryImpl();
+    }
+
+    /**
+     * Publisher d'événements de session HTTP.
+     * <p>Notifie Spring Security des créations et destructions de sessions HTTP,
+     * permettant à {@link #sessionRegistry()} de maintenir un état cohérent avec
+     * le conteneur de servlets.
+     *
+     * @return publisher à enregistrer en tant que listener de contexte Spring
+     */
+    @Bean
+    public HttpSessionEventPublisher httpSessionEventPublisher() {
+        return new HttpSessionEventPublisher();
+    }
+
+    /**
+     * Service de stockage des autorisations OAuth2 en mémoire.
+     * <p>Conserve les autorisations en cours (codes d'autorisation, access tokens, refresh
+     * tokens) en mémoire JVM. À remplacer par une implémentation JDBC en production
+     * pour survivre aux redémarrages du serveur.
+     *
+     * @return service d'autorisation en mémoire
+     */
+    @Bean
+    public OAuth2AuthorizationService authorizationService() {
+        return new InMemoryOAuth2AuthorizationService();
+    }
+
+    /**
+     * Service de stockage des consentements OAuth2 en mémoire.
+     * <p>Conserve les consentements utilisateur (scopes accordés par client) en mémoire
+     * JVM. À remplacer par une implémentation persistante en production.
+     *
+     * @return service de consentement en mémoire
+     */
+    @Bean
+    public OAuth2AuthorizationConsentService authorizationConsentService() {
+        return new InMemoryOAuth2AuthorizationConsentService();
+    }
 }
