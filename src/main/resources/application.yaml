@@ -18,3 +18,4 @@ logging:
     org.springframework.security: DEBUG
     org.springframework.security.oauth2: DEBUG
     org.springframework.web: DEBUG
+    org.hibernate.tool.schema: DEBUG

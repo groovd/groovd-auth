@@ -28,16 +28,8 @@ import org.springframework.security.config.annotation.web.configuration.OAuth2Au
 import org.springframework.security.config.annotation.web.configurers.oauth2.server.authorization.OAuth2AuthorizationServerConfigurer;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
-import org.springframework.security.crypto.password.PasswordEncoder;
-import org.springframework.security.oauth2.core.AuthorizationGrantType;
-import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
-import org.springframework.security.oauth2.core.oidc.OidcScopes;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
-import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository;
-import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
-import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings;
-import org.springframework.security.oauth2.server.authorization.settings.ClientSettings;
 import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer;
 import org.springframework.security.web.SecurityFilterChain;
@@ -75,7 +67,6 @@ import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
 @EnableWebSecurity
 @RequiredArgsConstructor
 public class SecurityConfig {
-    private final PasswordEncoder passwordEncoder;
 
     /**
      * Filter chain dédiée aux endpoints OAuth2 et OpenID Connect.
@@ -162,71 +153,18 @@ public class SecurityConfig {
         return http
                 .authorizeHttpRequests((authorize) -> authorize
                         .requestMatchers(AuthenticationEnums.AUTH_REQUEST_PATH.getValue()).permitAll()
+                        .requestMatchers(AuthenticationEnums.CLIENT_REQUEST_PATH.getValue()).permitAll()
                         .anyRequest().authenticated()
                 )
                 .csrf((httpSecurityCsrfConfigurer -> httpSecurityCsrfConfigurer
-                        .ignoringRequestMatchers(AuthenticationEnums.AUTH_REQUEST_PATH.getValue())))
+                        .ignoringRequestMatchers(AuthenticationEnums.AUTH_REQUEST_PATH.getValue())
+                        .ignoringRequestMatchers(AuthenticationEnums.CLIENT_REQUEST_PATH.getValue())))
                 // Form login handles the redirect to the login page from the
                 // authorization server filter chain
                 .formLogin(Customizer.withDefaults())
                 .build();
     }
 
-    /**
-     * Déclare le registre des clients OAuth2 autorisés à utiliser ce serveur.
-     *
-     * <p><strong>C'est quoi un client OAuth2 ?</strong><br>
-     * En OAuth2, un "client" est une application (Angular, mobile, microservice...) qui
-     * veut accéder à des ressources protégées au nom d'un utilisateur. Chaque client doit
-     * être enregistré sur le serveur d'autorisation, avec ses permissions précises.</p>
-     *
-     * <p><strong>Détail de la configuration du client {@code oidc-client} :</strong></p>
-     * <ul>
-     *   <li>{@code withId} : identifiant interne unique du client dans la base du serveur
-     *       (UUID aléatoire à chaque démarrage — à remplacer par un ID fixe en production).</li>
-     *   <li>{@code clientId} : l'identifiant public du client, celui que l'application
-     *       envoie dans ses requêtes OAuth2.</li>
-     *   <li>{@code clientSecret} : le mot de passe du client. Le préfixe {@code {noop}}
-     *       indique à Spring que le mot de passe n'est pas hashé (uniquement pour les tests).</li>
-     *   <li>{@code CLIENT_SECRET_BASIC} : méthode d'authentification du client — il envoie
-     *       ses credentials dans le header HTTP {@code Authorization: Basic base64(id:secret)}.</li>
-     *   <li>{@code AUTHORIZATION_CODE} : le flow OAuth2 autorisé. C'est le flow principal
-     *       avec redirection navigateur et échange de code (cf. chapitre 0).</li>
-     *   <li>{@code REFRESH_TOKEN} : autorise le client à renouveler ses access tokens
-     *       silencieusement sans redemander le mot de passe à l'utilisateur.</li>
-     *   <li>{@code redirectUri} : l'URL exacte vers laquelle le serveur redirige après
-     *       le consentement. Doit correspondre exactement à ce que le client envoie.</li>
-     *   <li>{@code postLogoutRedirectUri} : l'URL vers laquelle rediriger après la déconnexion.</li>
-     *   <li>{@code OidcScopes.OPENID} : scope obligatoire pour activer OpenID Connect.
-     *       Sans ce scope, pas d'ID Token.</li>
-     *   <li>{@code OidcScopes.PROFILE} : autorise l'accès au profil de l'utilisateur
-     *       (nom, prénom, photo...).</li>
-     * </ul>
-     *
-     * <p><strong>Attention — usage temporaire :</strong><br>
-     * {@link InMemoryRegisteredClientRepository} stocke les clients en mémoire.
-     * En production, il faudra utiliser {@code JdbcRegisteredClientRepository}
-     * pour persister les clients en base de données.</p>
-     *
-     * @return un {@link RegisteredClientRepository} en mémoire avec le client de test
-     */
-    @Bean
-    public RegisteredClientRepository registeredClientRepository() {
-        RegisteredClient oidcClient = RegisteredClient.withId(UUID.randomUUID().toString())
-                .clientId(AuthenticationEnums.OIDC_CLIENT_ID.getValue())
-                .clientSecret(passwordEncoder.encode(AuthenticationEnums.OIDC_CLIENT_SECRET.getValue()))
-                .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
-                .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
-                .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
-                .redirectUri(AuthenticationEnums.REDIRECT_URI.getValue())
-                .postLogoutRedirectUri(AuthenticationEnums.LOGOUT_REDIRECT_URI.getValue())
-                .scope(OidcScopes.OPENID)
-                .scope(OidcScopes.PROFILE)
-                .clientSettings(clientSettings())
-                .build();
-
-        return new InMemoryRegisteredClientRepository(oidcClient);
-    }
 
     /**
      * Personnalise le contenu des tokens JWT émis par le serveur d'autorisation.
@@ -286,31 +224,6 @@ public class SecurityConfig {
             }
         };
     }
-
-    /**
-     * Définit les paramètres de comportement du client OAuth2.
-     *
-     * <p><strong>{@code requireAuthorizationConsent(true)} :</strong><br>
-     * Force l'affichage de la page de consentement à chaque autorisation. L'utilisateur
-     * voit explicitement "L'application X veut accéder à : openid, profile" et doit
-     * approuver. Si {@code false}, le consentement est accordé silencieusement si
-     * l'utilisateur est déjà connecté.</p>
-     *
-     * <p><strong>{@code requireProofKey} (commenté) :</strong><br>
-     * Active l'obligation de PKCE (Proof Key for Code Exchange). Quand activé, le client
-     * doit fournir un {@code code_verifier} lors de l'échange du code contre les tokens.
-     * Obligatoire pour les apps mobiles et SPA (cf. chapitre 0, section PKCE).</p>
-     *
-     * @return les paramètres du client
-     */
-    @Bean
-    public ClientSettings clientSettings() {
-        return ClientSettings.builder()
-                .requireAuthorizationConsent(Boolean.TRUE)
-                //.requireProofKey(Boolean.TRUE)
-                .build();
-    }
-
 
     /**
      * Fournit la source de clés JWK (JSON Web Key) utilisée pour signer les tokens JWT.

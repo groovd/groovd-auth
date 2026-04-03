@@ -26,6 +26,7 @@ import lombok.RequiredArgsConstructor;
 @RequiredArgsConstructor
 public enum AuthenticationEnums {
     AUTH_REQUEST_PATH("/auth/**", "Authentication path"),
+    CLIENT_REQUEST_PATH("/clients", "Client management path"),
 
     /**
      * Chemin de la page de login HTML.
