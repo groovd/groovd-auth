@@ -10,8 +10,10 @@ import io.getgroovd.authserver.federation.UserRepositoryOAuth2UserHandler;
 import io.getgroovd.authserver.repositories.GoogleUserRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
@@ -79,7 +81,7 @@ public class SecurityConfig {
      * @return a security filter chain
      */
     @Bean
-    @Order(1)
+    @Order(Ordered.HIGHEST_PRECEDENCE)
     public SecurityFilterChain authorizationServerSecurityFilterChain(
             HttpSecurity http) {
         log.info("# authorizationServerSecurityFilterChain() bean called");
@@ -221,11 +223,14 @@ public class SecurityConfig {
      * 8. An instance of AuthorizationServerSettings to configure Spring Authorization Server.
      * @return AuthorizationServerSettings
      */
+    @Value("${auth.issuer-uri}")
+    private String issuerUri;
+
     @Bean
     public AuthorizationServerSettings authorizationServerSettings() {
         log.info("Configuring authorizationServerSettings");
         return AuthorizationServerSettings.builder()
-                .issuer("http://localhost:9000")
+                .issuer(issuerUri)
                 .build();
     }
 

@@ -1,5 +1,6 @@
 package io.getgroovd.authserver.federation;
 
+import io.getgroovd.authserver.shared.enums.Federated;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -52,7 +53,9 @@ public final class FederatedIdentityAuthenticationEntryPoint
      * @param loginPageUrl                 URL de la page de login affichée si {@code idp} est absent
      * @param clientRegistrationRepository repository pour résoudre le {@code registrationId}
      */
-    public FederatedIdentityAuthenticationEntryPoint(String loginPageUrl, ClientRegistrationRepository clientRegistrationRepository) {
+    public FederatedIdentityAuthenticationEntryPoint(
+            String loginPageUrl,
+            ClientRegistrationRepository clientRegistrationRepository) {
         this.redirectStrategy = new DefaultRedirectStrategy();
         this.delegate = new LoginUrlAuthenticationEntryPoint(loginPageUrl);
         this.clientRegistrationRepository = clientRegistrationRepository;
@@ -73,7 +76,7 @@ public final class FederatedIdentityAuthenticationEntryPoint
             @NonNull HttpServletResponse response,
             @NonNull AuthenticationException authenticationException)
             throws IOException, ServletException {
-        String idp = request.getParameter("idp");
+        String idp = request.getParameter(Federated.IDP.getValue());
         if (idp != null) {
             ClientRegistration clientRegistration = this.clientRegistrationRepository.findByRegistrationId(idp);
             if (clientRegistration != null) {

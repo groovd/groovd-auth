@@ -1,5 +1,7 @@
 server:
   port: 9000
+auth:
+  issuer-uri: http://127.0.0.1:9000
 spring:
   application:
     name: auth-server

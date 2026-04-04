@@ -16,8 +16,8 @@ import lombok.RequiredArgsConstructor;
 import org.jspecify.annotations.NonNull;
 import org.modelmapper.ModelMapper;
 import org.springframework.boot.CommandLineRunner;
-import org.springframework.context.annotation.Configuration;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
@@ -38,7 +38,7 @@ import java.util.Set;
  * <p><strong>Usage :</strong> données de développement uniquement. À supprimer ou
  * conditionner par profil ({@code @Profile("dev")}) avant mise en production.
  */
-@Configuration
+@Component
 @RequiredArgsConstructor
 public class ConfigureDataSample implements CommandLineRunner {
     private final UserRepository userRepository;
@@ -96,9 +96,9 @@ public class ConfigureDataSample implements CommandLineRunner {
 
     /**
      * Construit l'entité client OAuth2 {@code oidc-client} avec PKCE requis.
-     * <p>Scopes : {@code openid}. Grant types : {@code authorization_code},
-     * {@code refresh_token}, {@code client_credentials}. Redirect URI vers
-     * {@code oauthdebugger.com} pour les tests Postman/navigateur.
+     * <p>Scopes : {@code openid}, {@code profile}, {@code email}.
+     * Grant types : {@code authorization_code}, {@code refresh_token}, {@code client_credentials}.
+     * Redirect URI vers {@code oauthdebugger.com} pour les tests Postman/navigateur.
      *
      * @return l'entité client prête à être persistée
      */
@@ -112,7 +112,10 @@ public class ConfigureDataSample implements CommandLineRunner {
                 OAuthGrantType.AUTHORIZATION_CODE.getValue(),
                 OAuthGrantType.REFRESH_TOKEN.getValue(),
                 OAuthGrantType.CLIENT_CREDENTIALS.getValue()));
-        clientEntity.setScopes(Set.of(OAuthScope.OPENID.getValue()));
+        clientEntity.setScopes(Set.of(
+                OAuthScope.OPENID.getValue(),
+                OAuthScope.PROFILE.getValue(),
+                OAuthScope.EMAIL.getValue()));
         clientEntity.setRequireProofKey(Boolean.TRUE);
         clientEntity.setRedirectUris(Set.of(OidcClientDefault.REDIRECT_URI.getValue()));
         return clientEntity;
